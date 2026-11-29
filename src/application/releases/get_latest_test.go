@@ -279,6 +279,44 @@ func TestGetLatest_NuncaOfreceUnaVersionMasVieja(t *testing.T) {
 	}
 }
 
+func TestGetLatest_EligeLaVersionMasAlta_NoLaMasReciente(t *testing.T) {
+	// 1.2.9 se registró tarde (pub_date más nuevo): no debe tapar a 1.2.11.
+	reader := &fakeReader{rels: []Release{
+		{Version: "1.2.9", RolloutPercent: 100},
+		{Version: "1.2.11", RolloutPercent: 100},
+		{Version: "1.2.10", RolloutPercent: 100},
+	}}
+	uc := NewGetLatest(reader, fakeUoW{})
+	for _, current := range []string{"1.2.8", "1.2.10"} {
+		out, err := uc.Execute(context.Background(), GetLatestInput{
+			Target: "windows", CurrentVersion: current, Channel: "stable",
+		})
+		if err != nil {
+			t.Fatalf("err: %v", err)
+		}
+		if out.NoUpdate || out.Release == nil || out.Release.Version != "1.2.11" {
+			t.Fatalf("desde %s debe recibir 1.2.11, got %+v", current, out)
+		}
+	}
+}
+
+func TestGetLatest_VersionQueNoParseaNoLeGanaAUnaValida(t *testing.T) {
+	reader := &fakeReader{rels: []Release{
+		{Version: "nightly", RolloutPercent: 100},
+		{Version: "1.2.11", RolloutPercent: 100},
+	}}
+	uc := NewGetLatest(reader, fakeUoW{})
+	out, err := uc.Execute(context.Background(), GetLatestInput{
+		Target: "windows", CurrentVersion: "1.2.10", Channel: "stable",
+	})
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if out.NoUpdate || out.Release == nil || out.Release.Version != "1.2.11" {
+		t.Fatalf("debe recibir 1.2.11, got %+v", out)
+	}
+}
+
 func TestCompareVersions(t *testing.T) {
 	cases := []struct {
 		a, b string

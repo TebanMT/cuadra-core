@@ -41,8 +41,9 @@ type Reader interface {
 
 // Writer es la mutación admin que llama el pipeline al publicar y al liberar.
 // Insert registra un release nuevo; SetRollout cambia a quién se le ofrece
-// (0 = sólo gyms piloto, 100 = todos). Retirar un release roto sigue siendo
-// un soft-delete manual (docs/release.md).
+// (0 = sólo gyms piloto, 100 = todos). Detener un release roto = «Liberar
+// versión» con rollout 0 (cuadra-desktop docs/release.md §3.1); el arreglo
+// para quien ya lo instaló es una versión nueva, nunca una más vieja.
 type Writer interface {
 	Insert(tx sharedDomain.Transaction, r Release) error
 	// SetRollout actualiza rollout_percent de todos los targets de

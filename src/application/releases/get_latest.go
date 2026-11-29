@@ -35,9 +35,9 @@ type GetLatestOutput struct {
 	Release  *Release
 }
 
-// GetLatest recorre los releases recientes de (target, channel) y ofrece el
-// primero que le toca a ese gym (piloto o bucket de rollout), sólo si es más
-// nuevo que el que ya tiene.
+// GetLatest recorre los releases recientes de (target, channel) y, de los que
+// le tocan a ese gym (piloto o bucket de rollout), ofrece la versión MÁS ALTA
+// — no la más reciente por fecha — sólo si es más nueva que la que ya tiene.
 type GetLatest struct {
 	reader Reader
 	uow    sharedDomain.UnitOfWork
@@ -70,19 +70,40 @@ func (u *GetLatest) Execute(ctx context.Context, in GetLatestInput) (*GetLatestO
 	if err != nil {
 		return nil, err
 	}
+	// La versión más alta que le toca decide. Por número y no por pub_date:
+	// un registro tardío de una versión vieja (registro manual, rama de
+	// mantenimiento) no debe taparle la nueva a nadie.
+	var best *Release
 	for i := range recent {
-		rel := recent[i]
-		if !u.eligible(rel, in.GymID) {
+		if !u.eligible(recent[i], in.GymID) {
 			continue
 		}
-		// El primero que le toca decide: si no es más nuevo que el actual,
-		// el cliente ya está al día (o adelante, p.ej. un piloto) → 204.
-		if compareVersions(rel.Version, in.CurrentVersion) <= 0 {
-			return &GetLatestOutput{NoUpdate: true}, nil
+		if best == nil || higherVersion(recent[i].Version, best.Version) {
+			best = &recent[i]
 		}
-		return &GetLatestOutput{NoUpdate: false, Release: &rel}, nil
 	}
-	return &GetLatestOutput{NoUpdate: true}, nil
+	// Si no es más nueva que la instalada, el cliente ya está al día (o
+	// adelante, p.ej. un piloto) → 204.
+	if best == nil || compareVersions(best.Version, in.CurrentVersion) <= 0 {
+		return &GetLatestOutput{NoUpdate: true}, nil
+	}
+	return &GetLatestOutput{NoUpdate: false, Release: best}, nil
+}
+
+// higherVersion: a es mayor que b. Una versión que no parsea nunca le gana
+// a una que sí; entre dos que no parsean se queda la primera (la más
+// reciente por fecha, por el orden del reader).
+func higherVersion(a, b string) bool {
+	_, okA := parseVersion(a)
+	_, okB := parseVersion(b)
+	switch {
+	case okA && okB:
+		return compareVersions(a, b) > 0
+	case okA:
+		return true
+	default:
+		return false
+	}
 }
 
 func (u *GetLatest) eligible(rel Release, gymID *uuid.UUID) bool {
