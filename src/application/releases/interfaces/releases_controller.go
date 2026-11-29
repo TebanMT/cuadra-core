@@ -1,7 +1,9 @@
-// Package interfaces aloja el wire HTTP del módulo releases. Dos endpoints:
+// Package interfaces aloja el wire HTTP del módulo releases:
 //
 //   - GET  /api/v1/releases/latest/:target/:current_version
-//   - POST /api/v1/admin/releases   (shared-secret auth)
+//   - GET  /api/v1/releases/version/:target/:version
+//   - POST /api/v1/admin/releases                     (shared-secret auth)
+//   - POST /api/v1/admin/releases/:version/rollout    (shared-secret auth)
 //
 // Mantener wire layer separado del use case (igual que el resto del repo)
 // nos deja testear los use cases sin Gin y al revés.
@@ -21,16 +23,30 @@ import (
 	"github.com/cuadra/cuadra-core/src/shared/utils"
 )
 
-// Controller bundlea ambos endpoints. AdminToken vacío deshabilita el POST
-// admin (devuelve 503) — útil en entornos de desarrollo sin pipeline.
+// Controller bundlea los endpoints. AdminToken vacío deshabilita los POST
+// admin (devuelven 503) — útil en entornos de desarrollo sin pipeline.
 type Controller struct {
 	GetLatest       *releasesApp.GetLatest
+	GetByVersion    *releasesApp.GetReleaseByVersion
 	RegisterRelease *releasesApp.RegisterRelease
+	SetRollout      *releasesApp.SetReleaseRollout
 	AdminToken      string
 }
 
-func NewController(get *releasesApp.GetLatest, register *releasesApp.RegisterRelease, adminToken string) *Controller {
-	return &Controller{GetLatest: get, RegisterRelease: register, AdminToken: adminToken}
+func NewController(
+	get *releasesApp.GetLatest,
+	byVersion *releasesApp.GetReleaseByVersion,
+	register *releasesApp.RegisterRelease,
+	setRollout *releasesApp.SetReleaseRollout,
+	adminToken string,
+) *Controller {
+	return &Controller{
+		GetLatest:       get,
+		GetByVersion:    byVersion,
+		RegisterRelease: register,
+		SetRollout:      setRollout,
+		AdminToken:      adminToken,
+	}
 }
 
 func (ctrl *Controller) RegisterRoutes(r *gin.Engine) {
@@ -38,8 +54,50 @@ func (ctrl *Controller) RegisterRoutes(r *gin.Engine) {
 	// Public — Tauri updater. Sin auth: la firma ed25519 del payload
 	// embebida en el binario es lo que cierra el threat model (ADR-005 §2.1).
 	api.GET("/releases/latest/:target/:current_version", ctrl.handleGetLatest)
-	// Admin — el pipeline llama acá tras publicar el manifest.
+	// Público — el desktop baja el instalador de SU versión (para poder
+	// volver a ella) y verifica la firma con el mismo pubkey embebido.
+	api.GET("/releases/version/:target/:version", ctrl.handleGetByVersion)
+	// Admin — el pipeline llama acá tras publicar el manifest, y el workflow
+	// «Liberar versión» sube el rollout cuando el piloto la valida.
 	api.POST("/admin/releases", ctrl.handleRegister)
+	api.POST("/admin/releases/:version/rollout", ctrl.handleSetRollout)
+}
+
+// channelParam lee ?channel= (default 'stable'). false = inválido (400 ya
+// respondido).
+func channelParam(c *gin.Context) (string, bool) {
+	channel := c.DefaultQuery("channel", "stable")
+	if channel != "stable" && channel != "beta" {
+		utils.ErrorResponse(c, http.StatusBadRequest, errors.New("channel inválido"))
+		return "", false
+	}
+	return channel, true
+}
+
+// authorizeAdmin valida el shared secret del pipeline. false = ya respondió
+// 503 (sin token configurado) o 401 (token distinto).
+func (ctrl *Controller) authorizeAdmin(c *gin.Context) bool {
+	if ctrl.AdminToken == "" {
+		utils.ErrorResponse(c, http.StatusServiceUnavailable,
+			errors.New("admin releases endpoint deshabilitado (RELEASES_ADMIN_TOKEN no configurado)"))
+		return false
+	}
+	got := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
+	if subtle.ConstantTimeCompare([]byte(got), []byte(ctrl.AdminToken)) != 1 {
+		utils.ErrorResponse(c, http.StatusUnauthorized, errors.New("token admin inválido"))
+		return false
+	}
+	return true
+}
+
+func toManifest(rel *releasesApp.Release) manifestWire {
+	return manifestWire{
+		Version:   rel.Version,
+		Notes:     rel.Notes,
+		PubDate:   rel.PubDate,
+		URL:       rel.URL,
+		Signature: rel.SignatureEd25519,
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -75,9 +133,8 @@ func (ctrl *Controller) handleGetLatest(c *gin.Context) {
 	}
 	// Channel sale del query param ?channel= o default 'stable'. El selector
 	// en UI llega post-v1 (ADR-005 §2.3) pero el campo vive desde día 1.
-	channel := c.DefaultQuery("channel", "stable")
-	if channel != "stable" && channel != "beta" {
-		utils.ErrorResponse(c, http.StatusBadRequest, errors.New("channel inválido"))
+	channel, ok := channelParam(c)
+	if !ok {
 		return
 	}
 
@@ -107,13 +164,80 @@ func (ctrl *Controller) handleGetLatest(c *gin.Context) {
 		c.Status(http.StatusNoContent)
 		return
 	}
-	rel := out.Release
-	c.JSON(http.StatusOK, manifestWire{
-		Version:   rel.Version,
-		Notes:     rel.Notes,
-		PubDate:   rel.PubDate,
-		URL:       rel.URL,
-		Signature: rel.SignatureEd25519,
+	c.JSON(http.StatusOK, toManifest(out.Release))
+}
+
+// ---------------------------------------------------------------------------
+// GET /releases/version/:target/:version
+// ---------------------------------------------------------------------------
+
+func (ctrl *Controller) handleGetByVersion(c *gin.Context) {
+	target := c.Param("target")
+	version := c.Param("version")
+	if target == "" || version == "" {
+		utils.ErrorResponse(c, http.StatusBadRequest, errors.New("target y version requeridos"))
+		return
+	}
+	channel, ok := channelParam(c)
+	if !ok {
+		return
+	}
+	rel, err := ctrl.GetByVersion.Execute(c.Request.Context(), target, channel, version)
+	if err != nil {
+		if errors.Is(err, releasesApp.ErrReleaseNotFound) {
+			utils.ErrorResponse(c, http.StatusNotFound, err)
+			return
+		}
+		utils.ErrorResponse(c, http.StatusInternalServerError, err)
+		return
+	}
+	c.JSON(http.StatusOK, toManifest(rel))
+}
+
+// ---------------------------------------------------------------------------
+// POST /admin/releases/:version/rollout  (shared-secret)
+// ---------------------------------------------------------------------------
+
+type rolloutWire struct {
+	RolloutPercent *int   `json:"rollout_percent"`
+	Channel        string `json:"channel"`
+}
+
+func (ctrl *Controller) handleSetRollout(c *gin.Context) {
+	if !ctrl.authorizeAdmin(c) {
+		return
+	}
+	var req rolloutWire
+	if err := c.ShouldBindJSON(&req); err != nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, err)
+		return
+	}
+	if req.RolloutPercent == nil {
+		utils.ErrorResponse(c, http.StatusBadRequest, errors.New("rollout_percent requerido"))
+		return
+	}
+	version := c.Param("version")
+	err := ctrl.SetRollout.Execute(c.Request.Context(), releasesApp.SetReleaseRolloutInput{
+		Version:        version,
+		Channel:        req.Channel,
+		RolloutPercent: *req.RolloutPercent,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, releasesApp.ErrInvalidVersion),
+			errors.Is(err, releasesApp.ErrInvalidRollout),
+			errors.Is(err, releasesApp.ErrInvalidChannel):
+			utils.ErrorResponse(c, http.StatusBadRequest, err)
+		case errors.Is(err, releasesApp.ErrReleaseNotFound):
+			utils.ErrorResponse(c, http.StatusNotFound, err)
+		default:
+			utils.ErrorResponse(c, http.StatusInternalServerError, err)
+		}
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"version":         strings.TrimPrefix(version, "v"),
+		"rollout_percent": *req.RolloutPercent,
 	})
 }
 
@@ -134,14 +258,7 @@ type registerWire struct {
 }
 
 func (ctrl *Controller) handleRegister(c *gin.Context) {
-	if ctrl.AdminToken == "" {
-		utils.ErrorResponse(c, http.StatusServiceUnavailable,
-			errors.New("admin releases endpoint deshabilitado (RELEASES_ADMIN_TOKEN no configurado)"))
-		return
-	}
-	got := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
-	if subtle.ConstantTimeCompare([]byte(got), []byte(ctrl.AdminToken)) != 1 {
-		utils.ErrorResponse(c, http.StatusUnauthorized, errors.New("token admin inválido"))
+	if !ctrl.authorizeAdmin(c) {
 		return
 	}
 

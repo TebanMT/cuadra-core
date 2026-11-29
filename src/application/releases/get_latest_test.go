@@ -29,12 +29,31 @@ func (fakeUoW) Command(_ context.Context, fn func(tx sharedDomain.Transaction) e
 }
 
 type fakeReader struct {
-	rel *Release
-	err error
+	rel  *Release  // atajo: un solo release
+	rels []Release // varios, del más reciente al más viejo (gana sobre rel)
+	err  error
 }
 
-func (f *fakeReader) LatestForTarget(_ sharedDomain.Transaction, _, _ string) (*Release, error) {
-	return f.rel, f.err
+func (f *fakeReader) RecentForTarget(_ sharedDomain.Transaction, _, _ string, _ int) ([]Release, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.rels != nil {
+		return f.rels, nil
+	}
+	if f.rel != nil {
+		return []Release{*f.rel}, nil
+	}
+	return nil, nil
+}
+
+func (f *fakeReader) ByVersion(_ sharedDomain.Transaction, _, _, version string) (*Release, error) {
+	for i := range f.rels {
+		if f.rels[i].Version == version {
+			return &f.rels[i], nil
+		}
+	}
+	return nil, f.err
 }
 
 // ---------------------------------------------------------------------------
@@ -179,5 +198,189 @@ func TestGetLatest_ReaderError_Propaga(t *testing.T) {
 	})
 	if !errors.Is(err, boom) {
 		t.Errorf("err = %v, esperaba propagar reader error", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Piloto + respaldo a la versión general
+// ---------------------------------------------------------------------------
+
+func TestGetLatest_Piloto_RecibeReleaseEnRolloutCero(t *testing.T) {
+	pilot := uuid.New()
+	reader := &fakeReader{rels: []Release{
+		{Version: "1.2.11", RolloutPercent: 0},
+		{Version: "1.2.10", RolloutPercent: 100},
+	}}
+	uc := NewGetLatest(reader, fakeUoW{}).WithPilotGyms([]uuid.UUID{pilot})
+	out, err := uc.Execute(context.Background(), GetLatestInput{
+		Target: "windows", CurrentVersion: "1.2.10", Channel: "stable", GymID: &pilot,
+	})
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if out.NoUpdate || out.Release == nil || out.Release.Version != "1.2.11" {
+		t.Fatalf("el piloto debe recibir 1.2.11, got %+v", out)
+	}
+}
+
+func TestGetLatest_NoPiloto_CaeALaUltimaGeneral(t *testing.T) {
+	pilot, other := uuid.New(), uuid.New()
+	reader := &fakeReader{rels: []Release{
+		{Version: "1.2.11", RolloutPercent: 0},
+		{Version: "1.2.10", RolloutPercent: 100},
+	}}
+	uc := NewGetLatest(reader, fakeUoW{}).WithPilotGyms([]uuid.UUID{pilot})
+	for _, gym := range []*uuid.UUID{&other, nil} {
+		out, err := uc.Execute(context.Background(), GetLatestInput{
+			Target: "windows", CurrentVersion: "1.2.8", Channel: "stable", GymID: gym,
+		})
+		if err != nil {
+			t.Fatalf("err: %v", err)
+		}
+		if out.NoUpdate || out.Release == nil || out.Release.Version != "1.2.10" {
+			t.Fatalf("gym %v: debe recibir la general 1.2.10, got %+v", gym, out)
+		}
+	}
+}
+
+func TestGetLatest_NoPiloto_YaEnLaGeneral_204(t *testing.T) {
+	other := uuid.New()
+	reader := &fakeReader{rels: []Release{
+		{Version: "1.2.11", RolloutPercent: 0},
+		{Version: "1.2.10", RolloutPercent: 100},
+	}}
+	uc := NewGetLatest(reader, fakeUoW{}).WithPilotGyms([]uuid.UUID{uuid.New()})
+	out, err := uc.Execute(context.Background(), GetLatestInput{
+		Target: "windows", CurrentVersion: "1.2.10", Channel: "stable", GymID: &other,
+	})
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if !out.NoUpdate {
+		t.Fatalf("ya está en la general → 204, got %+v", out)
+	}
+}
+
+func TestGetLatest_NuncaOfreceUnaVersionMasVieja(t *testing.T) {
+	// Un gym que instaló a mano la del piloto no debe recibir la general vieja.
+	reader := &fakeReader{rels: []Release{
+		{Version: "1.2.11", RolloutPercent: 0},
+		{Version: "1.2.10", RolloutPercent: 100},
+	}}
+	uc := NewGetLatest(reader, fakeUoW{})
+	out, err := uc.Execute(context.Background(), GetLatestInput{
+		Target: "windows", CurrentVersion: "1.2.11", Channel: "stable",
+	})
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if !out.NoUpdate {
+		t.Fatalf("versión instalada más nueva que la general → 204, got %+v", out)
+	}
+}
+
+func TestGetLatest_EligeLaVersionMasAlta_NoLaMasReciente(t *testing.T) {
+	// 1.2.9 se registró tarde (pub_date más nuevo): no debe tapar a 1.2.11.
+	reader := &fakeReader{rels: []Release{
+		{Version: "1.2.9", RolloutPercent: 100},
+		{Version: "1.2.11", RolloutPercent: 100},
+		{Version: "1.2.10", RolloutPercent: 100},
+	}}
+	uc := NewGetLatest(reader, fakeUoW{})
+	for _, current := range []string{"1.2.8", "1.2.10"} {
+		out, err := uc.Execute(context.Background(), GetLatestInput{
+			Target: "windows", CurrentVersion: current, Channel: "stable",
+		})
+		if err != nil {
+			t.Fatalf("err: %v", err)
+		}
+		if out.NoUpdate || out.Release == nil || out.Release.Version != "1.2.11" {
+			t.Fatalf("desde %s debe recibir 1.2.11, got %+v", current, out)
+		}
+	}
+}
+
+func TestGetLatest_VersionQueNoParseaNoLeGanaAUnaValida(t *testing.T) {
+	reader := &fakeReader{rels: []Release{
+		{Version: "nightly", RolloutPercent: 100},
+		{Version: "1.2.11", RolloutPercent: 100},
+	}}
+	uc := NewGetLatest(reader, fakeUoW{})
+	out, err := uc.Execute(context.Background(), GetLatestInput{
+		Target: "windows", CurrentVersion: "1.2.10", Channel: "stable",
+	})
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if out.NoUpdate || out.Release == nil || out.Release.Version != "1.2.11" {
+		t.Fatalf("debe recibir 1.2.11, got %+v", out)
+	}
+}
+
+func TestCompareVersions(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"1.2.10", "1.2.9", 1},
+		{"1.2.9", "1.2.10", -1},
+		{"1.2.10", "1.2.10", 0},
+		{"v1.3.0", "1.2.99", 1},
+		{"2.0.0-beta.1", "1.9.9", 1},
+		{"1.2", "1.2.0", 0},
+		{"raro", "raro", 0},
+		{"raro", "1.0.0", 1},
+	}
+	for _, c := range cases {
+		if got := compareVersions(c.a, c.b); got != c.want {
+			t.Errorf("compareVersions(%q, %q) = %d, want %d", c.a, c.b, got, c.want)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// SetReleaseRollout / GetReleaseByVersion
+// ---------------------------------------------------------------------------
+
+type fakeWriter struct {
+	rows    int64
+	version string
+	channel string
+	percent int
+}
+
+func (f *fakeWriter) Insert(_ sharedDomain.Transaction, _ Release) error { return nil }
+func (f *fakeWriter) SetRollout(_ sharedDomain.Transaction, version, channel string, percent int) (int64, error) {
+	f.version, f.channel, f.percent = version, channel, percent
+	return f.rows, nil
+}
+
+func TestSetReleaseRollout(t *testing.T) {
+	w := &fakeWriter{rows: 1}
+	uc := NewSetReleaseRollout(w, fakeUoW{})
+	if err := uc.Execute(context.Background(), SetReleaseRolloutInput{Version: "v1.2.11", RolloutPercent: 100}); err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if w.version != "1.2.11" || w.channel != "stable" || w.percent != 100 {
+		t.Fatalf("writer recibió %+v", w)
+	}
+	if err := uc.Execute(context.Background(), SetReleaseRolloutInput{Version: "1.2.11", RolloutPercent: 101}); !errors.Is(err, ErrInvalidRollout) {
+		t.Fatalf("101 → ErrInvalidRollout, got %v", err)
+	}
+	w.rows = 0
+	if err := uc.Execute(context.Background(), SetReleaseRolloutInput{Version: "9.9.9", RolloutPercent: 100}); !errors.Is(err, ErrReleaseNotFound) {
+		t.Fatalf("sin filas → ErrReleaseNotFound, got %v", err)
+	}
+}
+
+func TestGetReleaseByVersion(t *testing.T) {
+	reader := &fakeReader{rels: []Release{{Version: "1.2.10", URL: "https://dl.entinta.app/desktop/v1.2.10/Tinta-Setup.exe"}}}
+	uc := NewGetReleaseByVersion(reader, fakeUoW{})
+	rel, err := uc.Execute(context.Background(), "windows", "stable", "v1.2.10")
+	if err != nil || rel.Version != "1.2.10" {
+		t.Fatalf("rel=%+v err=%v", rel, err)
+	}
+	if _, err := uc.Execute(context.Background(), "windows", "stable", "1.0.0"); !errors.Is(err, ErrReleaseNotFound) {
+		t.Fatalf("inexistente → ErrReleaseNotFound, got %v", err)
 	}
 }

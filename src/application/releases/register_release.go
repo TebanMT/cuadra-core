@@ -15,8 +15,9 @@ import (
 // channel forman la unique key — re-postear el mismo set falla con UNIQUE
 // constraint (intencional: hace al pipeline idempotente sólo por re-tag).
 //
-// rollout_percent default = 5 (ADR-005 §2.4 día 0). El pipeline puede
-// override-ar al subir si es hotfix urgente (100 directo).
+// rollout_percent: el pipeline registra en 0 (sólo gyms piloto, ver
+// get_latest) y el workflow «Liberar versión» lo sube a 100 cuando el piloto
+// la valida. Un hotfix urgente puede registrarse directo en 100.
 type RegisterReleaseInput struct {
 	Version          string
 	TargetPlatform   string

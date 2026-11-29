@@ -38,31 +38,19 @@ type releaseRow struct {
 	ForceImmediate   bool
 }
 
-func (r *PostgresStore) LatestForTarget(tx sharedDomain.Transaction, target, channel string) (*releases.Release, error) {
+const releaseColumns = `id, version, target_platform, channel, url, signature_ed25519,
+		       pub_date, notes, rollout_percent, force_immediate`
+
+func gormTxOf(tx sharedDomain.Transaction) (*gorm.DB, error) {
 	gormTx, ok := tx.(*sharedDomain.GormTransaction)
 	if !ok {
 		return nil, errors.New("releases.PostgresStore: transaction is not GORM-backed")
 	}
-	var row releaseRow
-	err := gormTx.Tx.Raw(`
-		SELECT id, version, target_platform, channel, url, signature_ed25519,
-		       pub_date, notes, rollout_percent, force_immediate
-		FROM releases
-		WHERE target_platform = ?
-		  AND channel = ?
-		  AND deleted_at IS NULL
-		ORDER BY pub_date DESC
-		LIMIT 1`, target, channel).Scan(&row).Error
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	if row.ID == uuid.Nil {
-		return nil, nil
-	}
-	return &releases.Release{
+	return gormTx.Tx, nil
+}
+
+func (row releaseRow) toDomain() releases.Release {
+	return releases.Release{
 		ID:               row.ID,
 		Version:          row.Version,
 		TargetPlatform:   row.TargetPlatform,
@@ -73,15 +61,86 @@ func (r *PostgresStore) LatestForTarget(tx sharedDomain.Transaction, target, cha
 		Notes:            row.Notes,
 		RolloutPercent:   row.RolloutPercent,
 		ForceImmediate:   row.ForceImmediate,
-	}, nil
+	}
+}
+
+func (r *PostgresStore) RecentForTarget(tx sharedDomain.Transaction, target, channel string, limit int) ([]releases.Release, error) {
+	db, err := gormTxOf(tx)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 1
+	}
+	var rows []releaseRow
+	err = db.Raw(`
+		SELECT `+releaseColumns+`
+		FROM releases
+		WHERE target_platform = ?
+		  AND channel = ?
+		  AND deleted_at IS NULL
+		ORDER BY pub_date DESC
+		LIMIT ?`, target, channel, limit).Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	out := make([]releases.Release, 0, len(rows))
+	for _, row := range rows {
+		if row.ID == uuid.Nil {
+			continue
+		}
+		out = append(out, row.toDomain())
+	}
+	return out, nil
+}
+
+func (r *PostgresStore) ByVersion(tx sharedDomain.Transaction, target, channel, version string) (*releases.Release, error) {
+	db, err := gormTxOf(tx)
+	if err != nil {
+		return nil, err
+	}
+	var row releaseRow
+	err = db.Raw(`
+		SELECT `+releaseColumns+`
+		FROM releases
+		WHERE target_platform = ?
+		  AND channel = ?
+		  AND version = ?
+		  AND deleted_at IS NULL
+		LIMIT 1`, target, channel, version).Scan(&row).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if row.ID == uuid.Nil {
+		return nil, nil
+	}
+	rel := row.toDomain()
+	return &rel, nil
+}
+
+func (r *PostgresStore) SetRollout(tx sharedDomain.Transaction, version, channel string, percent int) (int64, error) {
+	db, err := gormTxOf(tx)
+	if err != nil {
+		return 0, err
+	}
+	res := db.Exec(`
+		UPDATE releases
+		SET rollout_percent = ?
+		WHERE version = ?
+		  AND channel = ?
+		  AND deleted_at IS NULL`, percent, version, channel)
+	return res.RowsAffected, res.Error
 }
 
 func (r *PostgresStore) Insert(tx sharedDomain.Transaction, rel releases.Release) error {
-	gormTx, ok := tx.(*sharedDomain.GormTransaction)
-	if !ok {
-		return errors.New("releases.PostgresStore: transaction is not GORM-backed")
+	db, err := gormTxOf(tx)
+	if err != nil {
+		return err
 	}
-	err := gormTx.Tx.Exec(`
+	err = db.Exec(`
 		INSERT INTO releases (
 		    id, version, target_platform, channel, url,
 		    signature_ed25519, pub_date, notes, rollout_percent, force_immediate
