@@ -714,10 +714,15 @@ func main() {
 	// con shared secret para el pipeline. RELEASES_ADMIN_TOKEN vacío
 	// deshabilita el POST (devuelve 503) — válido para dev local.
 	releasesStore := releasesInfra.NewPostgresStore()
-	releasesGet := releasesApp.NewGetLatest(releasesStore, uow)
+	releasesGet := releasesApp.NewGetLatest(releasesStore, uow).
+		WithPilotGyms(parsePilotGyms(os.Getenv("TINTA_RELEASE_PILOT_GYMS")))
 	releasesRegister := releasesApp.NewRegisterRelease(releasesStore, uow)
 	releasesController := releasesCtrl.NewController(
-		releasesGet, releasesRegister, os.Getenv("RELEASES_ADMIN_TOKEN"),
+		releasesGet,
+		releasesApp.NewGetReleaseByVersion(releasesStore, uow),
+		releasesRegister,
+		releasesApp.NewSetReleaseRollout(releasesStore, uow),
+		os.Getenv("RELEASES_ADMIN_TOKEN"),
 	)
 	releasesController.RegisterRoutes(r)
 

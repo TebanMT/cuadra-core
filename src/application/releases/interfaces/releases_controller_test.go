@@ -40,10 +40,32 @@ type fakeStore struct {
 	rel       *releasesApp.Release
 	inserted  []releasesApp.Release
 	insertErr error // si != nil, Insert lo devuelve (ej. simular el UNIQUE)
+	rollouts  map[string]int
 }
 
-func (f *fakeStore) LatestForTarget(_ sharedDomain.Transaction, _, _ string) (*releasesApp.Release, error) {
-	return f.rel, nil
+func (f *fakeStore) RecentForTarget(_ sharedDomain.Transaction, _, _ string, _ int) ([]releasesApp.Release, error) {
+	if f.rel == nil {
+		return nil, nil
+	}
+	return []releasesApp.Release{*f.rel}, nil
+}
+
+func (f *fakeStore) ByVersion(_ sharedDomain.Transaction, _, _, version string) (*releasesApp.Release, error) {
+	if f.rel != nil && f.rel.Version == version {
+		return f.rel, nil
+	}
+	return nil, nil
+}
+
+func (f *fakeStore) SetRollout(_ sharedDomain.Transaction, version, _ string, percent int) (int64, error) {
+	if f.rel == nil || f.rel.Version != version {
+		return 0, nil
+	}
+	if f.rollouts == nil {
+		f.rollouts = map[string]int{}
+	}
+	f.rollouts[version] = percent
+	return 1, nil
 }
 
 func (f *fakeStore) Insert(_ sharedDomain.Transaction, r releasesApp.Release) error {
@@ -64,7 +86,13 @@ func newRouter(t *testing.T, store *fakeStore, adminToken string) *gin.Engine {
 	r := gin.New()
 	get := releasesApp.NewGetLatest(store, fakeUoW{})
 	reg := releasesApp.NewRegisterRelease(store, fakeUoW{})
-	ctrl := releasesIfaces.NewController(get, reg, adminToken)
+	ctrl := releasesIfaces.NewController(
+		get,
+		releasesApp.NewGetReleaseByVersion(store, fakeUoW{}),
+		reg,
+		releasesApp.NewSetReleaseRollout(store, fakeUoW{}),
+		adminToken,
+	)
 	ctrl.RegisterRoutes(r)
 	return r
 }
@@ -281,5 +309,82 @@ func TestAdminRegister_400_PayloadInvalido(t *testing.T) {
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("status = %d, want 400", w.Code)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// GET /releases/version/:target/:version
+// ---------------------------------------------------------------------------
+
+func TestGetByVersion_200_YFirma(t *testing.T) {
+	rel := &releasesApp.Release{Version: "1.2.10", URL: "https://dl.entinta.app/desktop/v1.2.10/Tinta-Setup.exe", SignatureEd25519: "sig"}
+	r := newRouter(t, &fakeStore{rel: rel}, "")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/releases/version/windows/1.2.10", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	var got map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &got)
+	if got["url"] != rel.URL || got["signature"] != "sig" {
+		t.Fatalf("body = %v", got)
+	}
+}
+
+func TestGetByVersion_404(t *testing.T) {
+	r := newRouter(t, &fakeStore{}, "")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/releases/version/windows/9.9.9", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", w.Code)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// POST /admin/releases/:version/rollout
+// ---------------------------------------------------------------------------
+
+func postRollout(r *gin.Engine, version, token, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/releases/"+version+"/rollout", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
+}
+
+func TestSetRollout_LiberaATodos(t *testing.T) {
+	store := &fakeStore{rel: &releasesApp.Release{Version: "1.2.11", RolloutPercent: 0}}
+	r := newRouter(t, store, "secreto")
+	if w := postRollout(r, "v1.2.11", "secreto", `{"rollout_percent":100}`); w.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	}
+	if store.rollouts["1.2.11"] != 100 {
+		t.Fatalf("rollout no se actualizó: %v", store.rollouts)
+	}
+}
+
+func TestSetRollout_Errores(t *testing.T) {
+	store := &fakeStore{rel: &releasesApp.Release{Version: "1.2.11"}}
+	r := newRouter(t, store, "secreto")
+	cases := []struct {
+		name, version, token, body string
+		want                       int
+	}{
+		{"sin token", "1.2.11", "", `{"rollout_percent":100}`, http.StatusUnauthorized},
+		{"token malo", "1.2.11", "otro", `{"rollout_percent":100}`, http.StatusUnauthorized},
+		{"sin porcentaje", "1.2.11", "secreto", `{}`, http.StatusBadRequest},
+		{"fuera de rango", "1.2.11", "secreto", `{"rollout_percent":150}`, http.StatusBadRequest},
+		{"versión inexistente", "9.9.9", "secreto", `{"rollout_percent":100}`, http.StatusNotFound},
+	}
+	for _, c := range cases {
+		if w := postRollout(r, c.version, c.token, c.body); w.Code != c.want {
+			t.Errorf("%s: status = %d, want %d", c.name, w.Code, c.want)
+		}
+	}
+	if w := postRollout(newRouter(t, store, ""), "1.2.11", "x", `{"rollout_percent":100}`); w.Code != http.StatusServiceUnavailable {
+		t.Errorf("sin RELEASES_ADMIN_TOKEN → 503, got %d", w.Code)
 	}
 }

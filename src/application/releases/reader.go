@@ -24,20 +24,28 @@ type Release struct {
 	ForceImmediate   bool
 }
 
-// Reader lee releases publicados. El use case GetLatest pide la última fila
-// (pub_date DESC) para un target+channel y luego aplica la lógica de rollout.
-// Se mantiene como interfaz para que los tests puedan inyectar un fake sin
-// montar Postgres.
+// Reader lee releases publicados. El use case GetLatest recorre los más
+// recientes (pub_date DESC) para un target+channel y se queda con el primero
+// que le toca a ese gym: así un release que todavía sólo es para los gyms
+// piloto no le quita la actualización general a los demás. Se mantiene como
+// interfaz para que los tests puedan inyectar un fake sin montar Postgres.
 type Reader interface {
-	// LatestForTarget devuelve el release más reciente NO soft-deleted para
-	// (target, channel). Retorna (nil, nil) si no hay ninguno.
-	LatestForTarget(tx sharedDomain.Transaction, target, channel string) (*Release, error)
+	// RecentForTarget devuelve hasta `limit` releases NO soft-deleted de
+	// (target, channel), del más reciente al más viejo. Vacío si no hay.
+	RecentForTarget(tx sharedDomain.Transaction, target, channel string, limit int) ([]Release, error)
+	// ByVersion devuelve el release exacto de (target, channel, version) o
+	// (nil, nil) si no existe. Lo usa el desktop para bajar y verificar el
+	// instalador de SU versión actual antes de actualizar (vuelta atrás).
+	ByVersion(tx sharedDomain.Transaction, target, channel, version string) (*Release, error)
 }
 
-// Writer es la mutación admin que llama el pipeline al publicar. Insertar
-// es la única operación — para "retirar" un release se hace UPDATE
-// rollout_percent=0 (soft pause) o un soft-delete (caso raro de release
-// roto). Ambos se manejan vía SQL manual desde docs/release.md, no via API.
+// Writer es la mutación admin que llama el pipeline al publicar y al liberar.
+// Insert registra un release nuevo; SetRollout cambia a quién se le ofrece
+// (0 = sólo gyms piloto, 100 = todos). Retirar un release roto sigue siendo
+// un soft-delete manual (docs/release.md).
 type Writer interface {
 	Insert(tx sharedDomain.Transaction, r Release) error
+	// SetRollout actualiza rollout_percent de todos los targets de
+	// (version, channel). Devuelve cuántas filas cambió.
+	SetRollout(tx sharedDomain.Transaction, version, channel string, percent int) (int64, error)
 }
