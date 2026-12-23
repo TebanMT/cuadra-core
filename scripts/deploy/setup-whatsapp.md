@@ -194,9 +194,9 @@ Hola {{1}}, tu plan vence HOY. Paga tu ficha en OXXO cuanto antes para no perder
 
 #### `broadcast_freeform`
 ```
-Hola {{1}}, {{2}} — {{3}}
+Hola {{1}}, tienes un mensaje de parte de {{2}}: {{3}} Esperamos verte pronto en el gym.
 ```
-`{{1}}`=member_first_name · `{{2}}`=message · `{{3}}`=gym_name
+`{{1}}`=member_first_name · `{{2}}`=gym_name · `{{3}}`=message
 
 ---
 
@@ -327,6 +327,9 @@ Por eso Tinta carga el costo de WhatsApp al plan, sin pasar la factura al client
 - Template no aprobado por Meta → revisa Content Template Builder
 - Número del destinatario no tiene WhatsApp registrado
 - Número del destinatario lo bloqueó (después de 1+ mensajes ignorados, Meta lo bloquea automático)
+
+**Error `21656` (ContentVariables invalid):**
+- Una variable lleva saltos de línea, tabs o espacios de más, va vacía, o el número de variables no coincide con el template aprobado. El provider ya colapsa los espacios y saltos; si reaparece, compara el template del Content SID contra `template.DefaultLibrary`.
 
 **`401 Unauthorized` en logs:**
 - `TWILIO_AUTH_TOKEN` mal copiado. Re-cópialo de Twilio dashboard.
