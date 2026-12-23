@@ -7,10 +7,12 @@ package whatsapp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/twilio/twilio-go"
@@ -293,16 +295,24 @@ func contentVariablesJSON(templateKey string, vars map[string]string) string {
 	if def == nil {
 		return ""
 	}
-	parts := make([]string, 0, len(def.Variables))
+	positional := make(map[string]string, len(def.Variables))
 	for i, name := range def.Variables {
-		v, ok := vars[name]
-		if !ok {
-			v = ""
-		}
-		// Twilio expects a JSON object keyed by string position ("1","2",...).
-		parts = append(parts, fmt.Sprintf("%q:%q", fmt.Sprint(i+1), v))
+		positional[strconv.Itoa(i+1)] = singleLine(vars[name])
 	}
-	return "{" + strings.Join(parts, ",") + "}"
+	// json.Marshal y no %q: el escape de Go (\U0001fae9, \x7f) no es JSON
+	// válido y Twilio rechaza el mensaje completo.
+	raw, err := json.Marshal(positional)
+	if err != nil {
+		return "" // inalcanzable: map[string]string siempre serializa
+	}
+	return string(raw)
+}
+
+// singleLine colapsa saltos de línea, tabs y espacios repetidos a un solo
+// espacio. WhatsApp no los admite dentro de una variable de template: Twilio
+// acepta la petición y después falla el mensaje con error 21656.
+func singleLine(v string) string {
+	return strings.Join(strings.Fields(v), " ")
 }
 
 func renderForFreeform(templateKey string, vars map[string]string) (string, error) {
